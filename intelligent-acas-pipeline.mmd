@@ -1,0 +1,78 @@
+---
+title: Intelligent ACAS Pipeline
+config:
+  theme: neutral
+  flowchart:
+    nodeSpacing: 38
+    rankSpacing: 42
+---
+flowchart TD
+    A["Calibrated CASA Measurement Sets"] --> B{"Agent: Select target fields,<br/>spectral windows, and visibility column"}
+    B -.- Bc["listobs(vis=ms)<br/>msmetadata() · table.colnames()"]
+    B --> C["Prepare selected data<br/>split() or concat() as needed"]
+    C --> D{"Are line-free windows needed?"}
+
+    D -->|Yes| E{"Agent: Check projected baseline coverage<br/>and choose baseline ranges"}
+    E -.- Ec["casatools.table().getcol('UVW')<br/>Compute sqrt(u² + v²) and count usable samples"]
+    E --> F{"Agent: Compare the two amplitude views<br/>and mark line and line-free channels"}
+    F -.- Fc["plotms(xaxis='channel', yaxis='amp', uvrange=...)<br/>CASA table: per-channel weighted mean amplitude<br/>using matching selections, flags, and weights"]
+    F -->|Unclear| G["Tighten the baseline limit or zoom in<br/>and regenerate both views"]
+    G --> F
+    F -->|Still uncertain| H["Keep the selection pending"]
+    F -->|Supported| I["Record line channels, guard bands,<br/>and line-free windows"]
+    I --> J["Check channel bounds and usable coverage<br/>Pipeline helper: validate-linefree"]
+    J -->|Revise| F
+    J -->|Passed| K{"Agent: Is self-calibration warranted?"}
+    D -->|No| K
+
+    subgraph SC["Phase-only self-calibration · evaluate every round"]
+        direction TB
+        L0["Round 0: Build the continuum model and keep<br/>the original MS and image as the rollback point<br/>tclean(specmode='mfs') · imstat()"]
+        Ready{"Agent: Is the model usable and the<br/>expected per-solution SNR sufficient?"}
+        L0 --> Ready
+        Ready -->|Yes| First["Round 1: Set solint='inf'"]
+        First --> Solve["Load the last accepted model on a trial copy<br/>ft(usescratch=True)<br/>gaincal(calmode='p', solint=..., refant=...)"]
+        Solve --> Trial["Apply the trial calibration on a working copy<br/>applycal(gaintable=...)"]
+        Trial --> Reimage["Re-image the corrected data with matching<br/>selection, weighting, and evaluation regions<br/>tclean(specmode='mfs', datacolumn='corrected')"]
+        Reimage --> M{"Agent: Compare with the<br/>last accepted round"}
+        M -.- ImageQA["Image · imstat()<br/>Peak, off-source RMS, peak/RMS (SNR and dynamic range),<br/>integrated flux in a fixed aperture, and residual structure"]
+        M -.- GainQA["Solutions · casatools.table().getcol('SNR')<br/>Inspect solution SNR and valid-solution fraction by antenna/SPW<br/>Phase · plotms(xaxis='time', yaxis='phase', ...)<br/>Compare matched before/after samples; use model-relative phase as needed"]
+        M -->|SNR drops beyond tolerance or QA fails| Rollback["Reject the trial and stop<br/>Restore the last accepted MS, model, image, and gain chain<br/>Use round 0 if round 1 fails"]
+        M -->|Marginal improvement| Finish["Stop and retain the last accepted round"]
+        M -->|Meaningful improvement and QA passes| Accept["Accept the round and save its gain chain,<br/>corrected MS, image, and model"]
+        Accept --> Next{"Agent: Do phase changes and solution SNR<br/>support a shorter solint?"}
+        Next -->|Yes| Shorter["Round 2 and later: Choose a shorter solint<br/>and use the newly accepted model"]
+        Shorter --> Solve
+        Next -->|No| Finish
+    end
+    K -->|Yes| L0
+    K -->|Skip| O["Continue with the existing calibration"]
+    Ready -->|No| O
+    Rollback --> N["Promote the retained calibration<br/>applycal() on a line-preserving copy when needed<br/>If round 0 is retained, use the original calibration"]
+    Finish --> N
+    N --> P["Run either or both imaging branches"]
+    O --> P
+
+    P -->|Continuum| Q{"Agent: Choose weighting,<br/>CLEAN mask, and stopping threshold"}
+    Q -.- Qc["tclean(specmode='mfs', niter=0)<br/>imstat() for diagnostic RMS"]
+    Q --> R["tclean(specmode='mfs')<br/>using the selected continuum channels"]
+
+    P -->|Spectral line| S{"Agent: Set the spectral grid and decide<br/>whether continuum subtraction is needed"}
+    S -.- Sc["listobs() · ms.cvelfreqs()<br/>plotms(xaxis='channel', yaxis='amp')"]
+    S -->|Subtract continuum| T["uvcontsub() using validated fit channels"]
+    S -->|Image directly| U["tclean(specmode='cube')"]
+    T --> U
+
+    R --> V["Apply PB correction as needed and export FITS<br/>impbcor() · exportfits()"]
+    U --> V
+    V --> W{"Agent: Review beam, coordinates,<br/>noise, residuals, and coverage"}
+    W -.- Wc["imhead() for metadata<br/>imstat() for image and residual statistics"]
+    W -->|Pass| X["Deliver science products, QA, and run records"]
+    W -->|Revise| Y["Update parameters and rerun affected stages"]
+
+    classDef agent fill:#fff2ce,stroke:#996b00,color:#332400
+    classDef command fill:#eaf3ff,stroke:#4777aa,color:#12365a
+    classDef rollback fill:#fde8e6,stroke:#a84136,color:#66281f
+    class B,E,F,K,Ready,M,Next,Q,S,W agent
+    class Bc,Ec,Fc,ImageQA,GainQA,Qc,Sc,Wc command
+    class Rollback rollback
