@@ -8,7 +8,6 @@ file can also be imported by ordinary Python tooling.
 from __future__ import annotations
 
 import json
-import hashlib
 import math
 import re
 import shutil
@@ -38,6 +37,7 @@ _INTERNAL_KEYS = {
     "line_free_selection",
     "required_field_spws",
     "max_flagged_fraction",
+    "max_flag_increase",
     "expected_type",
     "require_beam",
     "minimum_channels",
@@ -492,82 +492,24 @@ def _fitspec_subset(value: dict, required: list[tuple[int, int]]) -> dict:
 
 
 def _verify_linefree_identity(vis: Path, selection: dict, required: list[tuple[int, int]], column: str) -> None:
-    identity = selection.get("identity")
-    if not isinstance(identity, dict):
-        raise ValueError("line_free_selection.identity is required")
-    identity_path = identity.get("measurement_set", identity.get("ms", selection.get("ms", selection.get("measurement_set"))))
-    if not identity_path or Path(identity_path).expanduser().resolve() != vis:
-        raise ValueError("line-free identity does not name the input Measurement Set")
-    if _column_name(column) != str(identity.get("visibility_column", "")).upper():
-        raise ValueError("line-free identity was reviewed against a different visibility column")
+    from workflow_channels import _check_identity, _identity, _selection_windows
 
-    field_records = identity.get("fields")
-    spw_records = identity.get("spws")
-    pair_records = identity.get("field_spw")
-    if not isinstance(field_records, list) or not isinstance(spw_records, list) or not isinstance(pair_records, list):
-        raise ValueError("line-free identity needs fields, spws and field_spw metadata records")
-    field_identity = {}
-    for field in field_records:
-        field_id = int(field.get("field_id", field.get("id", -1)))
-        field_identity[field_id] = field
-    spw_identity = {}
-    for spw in spw_records:
-        spw_id = int(spw.get("spw_id", spw.get("id", -1)))
-        spw_identity[spw_id] = spw
+    _selection_windows(selection)
+    report_path = selection.get("validation_report")
+    if not isinstance(report_path, str) or not report_path:
+        raise ValueError("Run validate-linefree first and pass its complete line_free_selection")
+    try:
+        report = json.loads(Path(report_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Cannot read validation report: {report_path}") from exc
+    if (not isinstance(report, dict) or report.get("task") != "validate-linefree"
+            or report.get("status") != "ok" or report.get("failures") != []
+            or report.get("line_free_selection") != selection):
+        raise ValueError("Selection must match a successful validate-linefree report")
 
     casatools = _require_casa_tools()
-    _table_summary(vis, require_column=_column_name(column))
-    field_table = _open_table(casatools.table, vis / "FIELD")
-    try:
-        field_names = [str(name) for name in field_table.getcol("NAME")]
-    finally:
-        field_table.close()
-    spw_table = _open_table(casatools.table, vis / "SPECTRAL_WINDOW")
-    live_spws = {}
-    try:
-        for spw_id in sorted({spw for _, spw in required}):
-            if spw_id < 0 or spw_id >= spw_table.nrows():
-                raise ValueError(f"Required SPW {spw_id} is absent from the input Measurement Set")
-            frequencies = [float(value) for value in spw_table.getcell("CHAN_FREQ", spw_id)]
-            nchan = len(frequencies)
-            freq_ref = int(spw_table.getcell("MEAS_FREQ_REF", spw_id))
-            digest = hashlib.sha256(b"".join(struct.pack("<d", value) for value in frequencies)).hexdigest()
-            expected = spw_identity.get(spw_id)
-            if expected is None:
-                raise ValueError(f"Line-free identity is missing SPW {spw_id}")
-            if int(expected.get("nchan", -1)) != nchan:
-                raise ValueError(f"SPW {spw_id} channel count changed since line-free review")
-            if int(expected.get("native_frequency_reference_code", -1)) != freq_ref:
-                raise ValueError(f"SPW {spw_id} frequency reference changed since line-free review")
-            expected_hash = expected.get("channel_freq_sha256", expected.get("channel_frequency_sha256", ""))
-            if str(expected_hash).lower() != digest:
-                raise ValueError(f"SPW {spw_id} channel grid changed since line-free review")
-            live_spws[spw_id] = {"nchan": nchan, "frequency_reference_code": freq_ref, "channel_freq_sha256": digest}
-    finally:
-        spw_table.close()
-
-    reviewed_pairs = {
-        (int(item["field_id"]), int(item["spw_id"]))
-        for item in pair_records
-        if isinstance(item, dict) and "field_id" in item and "spw_id" in item
-    }
-    for field_id, spw_id in required:
-        if (field_id, spw_id) not in reviewed_pairs:
-            raise ValueError(f"Line-free identity is missing field/SPW pair {field_id}/{spw_id}")
-        if field_id < 0 or field_id >= len(field_names):
-            raise ValueError(f"Required field {field_id} is absent from the input Measurement Set")
-        expected_field = field_identity.get(field_id)
-        if expected_field is None:
-            raise ValueError(f"Line-free identity is missing field {field_id}")
-        if str(expected_field.get("name", "")) != field_names[field_id]:
-            raise ValueError(f"Field {field_id} name changed since line-free review")
-        fit_window = next((
-            item for item in selection["windows"]
-            if int(item["field_id"]) == field_id and int(item["spw_id"]) == spw_id
-            and item.get("decision") == "accepted"
-        ), None)
-        if fit_window is None or int(fit_window.get("nchan", -1)) != live_spws[spw_id]["nchan"]:
-            raise ValueError(f"Line-free channel window for field {field_id}, SPW {spw_id} has stale dimensions")
+    actual = _identity(casatools.table, vis, required, _column_name(column))
+    _check_identity(selection.get("identity"), actual)
 
     # Confirm every explicitly required field/SPW pair still has rows in this MS.
     metadata = casatools.msmetadata()
@@ -603,14 +545,11 @@ def subtract_continuum(params: dict, out: Path) -> dict:
     out = _empty_output_dir(out)
     vis = _input_path(params.get("vis"))
     _reject_path_overlap(out, [vis])
+    if "fitspec" in params:
+        raise ValueError("Pass line_free_selection from validate-linefree instead of top-level fitspec")
     selection = params.get("line_free_selection")
     if not isinstance(selection, dict):
         raise ValueError("line_free_selection is required; continuum fits must be explicit")
-    selected_ms = selection.get("ms", selection.get("measurement_set"))
-    if selected_ms is None:
-        selected_ms = selection.get("identity", {}).get("ms", selection.get("identity", {}).get("measurement_set"))
-    if not selected_ms or Path(selected_ms).expanduser().resolve() != vis:
-        raise ValueError("line_free_selection identity does not match the input Measurement Set")
     column = str(params.get("datacolumn", "")).lower()
     if column not in {"data", "corrected", "model", "float_data", "lag_data"}:
         raise ValueError("datacolumn must explicitly name the input visibility column")
@@ -695,6 +634,10 @@ def _solution_summary(caltable: Path) -> dict:
             summary["flagged_fraction"] = float(flagged) / count if count else None
             summary["solution_count"] = count
             summary["valid_solution_count"] = count - flagged
+            if "SPECTRAL_WINDOW_ID" in columns:
+                spws = table.getcol("SPECTRAL_WINDOW_ID")
+                valid_rows = (~flags).reshape(-1, rows).any(axis=0)
+                summary["valid_spws"] = sorted(set(map(int, spws[valid_rows])))
         else:
             summary["flagged_fraction"] = None
         return summary
@@ -702,23 +645,69 @@ def _solution_summary(caltable: Path) -> dict:
         table.close()
 
 
-def _has_nonzero_model(vis: Path) -> bool:
-    casatools = _require_casa_tools()
-    table = _open_table(casatools.table, vis)
-    try:
-        if "MODEL_DATA" not in set(table.colnames()) or table.nrows() < 1:
-            return False
-        for row in range(min(8, int(table.nrows()))):
-            model = table.getcell("MODEL_DATA", row)
-            if hasattr(model, "size") and int(model.size) and bool((abs(model) > 0).any()):
-                return True
+def _has_nonzero_model(vis: Path, field: str, spw: str) -> bool:
+    """Look for finite, unflagged model signal within the solve selection."""
+    import numpy as np
+    from contextlib import closing
+    from workflow_channels import _open_table as read_table
+
+    tools = _require_casa_tools()
+    with closing(tools.ms()) as ms:
+        selected = ms.msseltoindex(vis=str(vis), field=str(field), spw=str(spw))
+    fields = ",".join(str(int(f)) for f in selected["field"])
+    if not fields:
         return False
-    finally:
-        table.close()
+    with read_table(tools.table, vis / "DATA_DESCRIPTION") as dd:
+        spws = dd.getcol("SPECTRAL_WINDOW_ID")
+    with read_table(tools.table, vis) as table:
+        if "MODEL_DATA" not in table.colnames():
+            return False
+        for ddid, sid in enumerate(spws):
+            ranges = [slice(lo, hi + 1, step) for num, lo, hi, step in selected["channel"] if num == sid]
+            if not ranges:
+                continue
+            query = f"FIELD_ID IN [{fields}] && DATA_DESC_ID == {ddid} && !FLAG_ROW"
+            with closing(table.query(query)) as view:
+                for start in range(0, view.nrows(), 128):
+                    count = min(128, view.nrows() - start)
+                    model = view.getcol("MODEL_DATA", start, count)
+                    valid = np.isfinite(model) & (model != 0) & ~view.getcol("FLAG", start, count)
+                    if any(valid[:, channels, :].any() for channels in ranges):
+                        return True
+    return False
+
+
+def _flag_summary(task, vis, apply):
+    selection = {key: apply[key] for key in (
+        "field", "spw", "intent", "scan", "timerange", "antenna", "uvrange", "observation",
+    ) if key in apply}
+    report = call_casa_task("flagdata", task.flagdata, vis=str(vis), mode="summary",
+                            flagbackup=False, **selection)
+    if not report.get("total") or not report.get("spw"):
+        raise RuntimeError("No selected applycal data for flag comparison")
+    return {"fraction": report["flagged"] / report["total"], "total": report["total"],
+            "spws": sorted(int(key) for key, item in report["spw"].items() if item["total"])}
+
+
+def _check_spwmap(mapping, targets, valid):
+    if not isinstance(mapping, list):
+        raise ValueError("applycal.spwmap must be a list")
+    if len(mapping) == 1 and isinstance(mapping[0], list):
+        mapping = mapping[0]
+        if not mapping:
+            raise ValueError("Empty nested applycal.spwmap")
+    if any(type(value) is not int or value < 0 for value in mapping):
+        raise ValueError("Expected one non-negative solution SPW ID per spwmap entry")
+    for target in targets:
+        if mapping and target >= len(mapping):
+            raise ValueError(f"applycal.spwmap missing target SPW {target}")
+        source = mapping[target] if mapping else target
+        if source not in valid:
+            raise RuntimeError(f"No valid solution SPW {source} for target SPW {target}")
 
 
 def selfcal_round(params: dict, out: Path) -> dict:
-    """Solve on a private MS copy; apply to a separate private target only if accepted."""
+    """Solve on a private MS copy and optionally apply to a separate trial copy."""
     out = _empty_output_dir(out)
     source = _input_path(params.get("vis"))
     for key in ("field", "spw", "solint", "refant"):
@@ -726,11 +715,28 @@ def selfcal_round(params: dict, out: Path) -> dict:
             raise ValueError(f"selfcal-round requires explicit {key}")
     if "accept" not in params or not isinstance(params["accept"], bool):
         raise ValueError("accept must be an explicit boolean decision for this self-calibration round")
+    max_increase = params.get("max_flag_increase")
+    if max_increase is not None and type(max_increase) not in (int, float):
+        raise ValueError("max_flag_increase must be a numeric fraction")
+    if max_increase is not None and not 0 <= max_increase <= 1:
+        raise ValueError("max_flag_increase must be between 0 and 1")
     apply_source = None
     if params["accept"]:
         if not params.get("apply_vis"):
-            raise ValueError("accepted self-calibration requires an explicit apply_vis target")
+            raise ValueError("trial application requires an explicit apply_vis target")
         apply_source = _input_path(params["apply_vis"], "apply_vis")
+        apply_kwargs = params.get("applycal", {})
+        if not isinstance(apply_kwargs, dict):
+            raise ValueError("applycal must be an object of CASA applycal keyword arguments")
+        apply_kwargs = dict(apply_kwargs)
+        if "vis" in apply_kwargs:
+            raise ValueError("applycal.vis is fixed to the private apply target")
+        apply_kwargs.setdefault("field", params.get("apply_field", params["field"]))
+        apply_kwargs.setdefault("spw", params.get("apply_spw", params["spw"]))
+        combined = {part.strip().lower() for part in str(params.get("combine", "")).split(",")}
+        _check_spwmap(apply_kwargs.get("spwmap", []), [], [])
+        if "spw" in combined and not apply_kwargs.get("spwmap"):
+            raise ValueError("combine=spw requires explicit applycal.spwmap before trial application")
     _reject_path_overlap(out, [source] + ([apply_source] if apply_source else []))
     private_vis = out / "private.ms"
     shutil.copytree(source, private_vis, symlinks=False)
@@ -752,13 +758,15 @@ def selfcal_round(params: dict, out: Path) -> dict:
         }
         ft_result = call_casa_task("ft", task.ft, **ft_kwargs)
         model_source = "ft:model_image"
-    elif _has_nonzero_model(private_vis):
-        model_source = "MODEL_DATA"
     else:
+        model_source = "MODEL_DATA"
+    if not _has_nonzero_model(private_vis, params["field"], params["spw"]):
         raise ValueError(
-            "Self-calibration requires nonzero MODEL_DATA or an explicit model_image for ft"
+            "No finite nonzero unflagged MODEL_DATA in selected field/SPW after model setup"
         )
     solve_kwargs = _task_kwargs(params, excluded=_INTERNAL_KEYS | {"interp", "calwt", "applymode"})
+    solve_kwargs.setdefault("minsnr", 3.0)
+    solve_kwargs.setdefault("calmode", "p")
     solve_kwargs.update({"vis": str(private_vis), "caltable": str(caltable)})
     gain_result = call_casa_task("gaincal", task.gaincal, **solve_kwargs)
     if not caltable.is_dir():
@@ -774,24 +782,27 @@ def selfcal_round(params: dict, out: Path) -> dict:
             raise RuntimeError(
                 f"Self-calibration solution flagged fraction {measured} exceeds configured limit {threshold}"
             )
+    flag_check = None
     applied = False
     apply_result = None
     applied_vis = None
     if params["accept"]:
-        apply_kwargs = params.get("applycal", {})
-        if not isinstance(apply_kwargs, dict):
-            raise ValueError("applycal must be an object of CASA applycal keyword arguments")
-        apply_kwargs = dict(apply_kwargs)
-        if "vis" in apply_kwargs:
-            raise ValueError("applycal.vis is fixed to the private apply target")
-        apply_kwargs.setdefault("field", params.get("apply_field", params["field"]))
-        apply_kwargs.setdefault("spw", params.get("apply_spw", params["spw"]))
         apply_kwargs.setdefault("gaintable", [str(caltable)])
         if apply_kwargs["gaintable"] != [str(caltable)]:
             raise ValueError("applycal.gaintable must refer only to this round's private calibration table")
         applied_vis = out / "applied.ms"
         shutil.copytree(apply_source, applied_vis, symlinks=False)
+        before = _flag_summary(task, applied_vis, apply_kwargs)
+        _check_spwmap(apply_kwargs.get("spwmap", []), before["spws"], solution.get("valid_spws", []))
         apply_result = call_casa_task("applycal", task.applycal, vis=str(applied_vis), **apply_kwargs)
+        after = _flag_summary(task, applied_vis, apply_kwargs)
+        increase = after["fraction"] - before["fraction"]
+        flag_check = {"before": before, "after": after, "increase": increase, "limit": max_increase}
+        (out / "apply_flags.json").write_text(json.dumps(flag_check, indent=2), encoding="utf-8")
+        if before["total"] != after["total"] or before["spws"] != after["spws"]:
+            raise RuntimeError("applycal flag summaries cover different selections")
+        if max_increase is not None and increase > max_increase + 1e-12:
+            raise RuntimeError(f"data_loss: applycal flag increase {increase:.4f} exceeds {max_increase}")
         summary = _table_summary(applied_vis)
         if "CORRECTED_DATA" not in summary["columns"]:
             raise RuntimeError("applycal completed without a CORRECTED_DATA column in the private apply target")
@@ -800,11 +811,11 @@ def selfcal_round(params: dict, out: Path) -> dict:
         summary = _table_summary(private_vis)
     return {
         "stage": "selfcal-round",
-        "status": "accepted_applied" if applied else "solved_not_applied",
+        "status": "trial_applied" if applied else "solved_not_applied",
         "inputs": [str(source)] + ([str(apply_source)] if apply_source else []),
         "parameters": _as_json(solve_kwargs),
         "outputs": [str(private_vis), str(caltable)] + ([str(applied_vis)] if applied_vis else []),
-        "qa": {"solution": solution, "model_source": model_source, "private_ms": summary, "accepted": params["accept"], "applied": applied},
+        "qa": {"solution": solution, "model_source": model_source, "private_ms": summary, "apply_flags": flag_check, "applied": applied},
         "task_result": {"ft": _as_json(ft_result), "gaincal": _as_json(gain_result), "applycal": _as_json(apply_result)},
         "acceptance_note": str(params.get("acceptance_note", "")),
     }
@@ -824,7 +835,8 @@ def _fits_summary(path: Path, require_beam: bool = False) -> dict:
         if not shape or any(value < 1 for value in shape):
             raise RuntimeError(f"FITS image has an invalid shape: {path}")
         header = hdu.header
-        if int(header.get("NAXIS", 0)) < 2:
+        naxis = int(header.get("NAXIS", 0))
+        if naxis < 2:
             raise RuntimeError(f"FITS image lacks two spatial axes: {path}")
         if not header.get("CTYPE1") or not header.get("CTYPE2"):
             raise RuntimeError(f"FITS image is missing spatial WCS axes: {path}")

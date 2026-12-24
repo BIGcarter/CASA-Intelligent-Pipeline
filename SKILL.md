@@ -37,6 +37,8 @@ For any existing or newly generated CASA `listobs(listfile=...)` report, read on
 
 Use the [CASA workflow CLI](references/cli.md) in a run directory separate from supplied datasets. Choose commands by product and verify parameters against installed CASA. Run input-mutating tasks only on verified private working copies. Review stage records and QA before advancing past science decisions such as line-free selection or self-cal adoption.
 
+Use the [channel defaults](references/cli-channels.md#validate-linefree) and [self-calibration safeguards](references/cli-science.md#selfcal_round) as starting points. Record reasons for overrides. Keep the successful validation report with its selection. A trial application still needs image comparison and an explicit science decision.
+
 Share one append-only `operations.jsonl` in the workflow work directory across all runs and trials. Follow the [operation log procedure](references/cli.md#operation-log) for every CASA task call, script creation/edit and parameter rerun. Log reason and observed outcome before proceeding. For reruns include prior attempt, exact changes and motivating evidence.
 
 For each product record the data column, field/SPW selection, units, beam, RMS with measurement region, and primary-beam (PB) policy. For cubes add rest frequency, output frame, channel spacing, valid coverage and any continuum subtraction method. Validate on-disk CASA images or FITS headers. Hand off the operation log path and distinguish completed, blocked and unverified stages.

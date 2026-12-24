@@ -3,14 +3,9 @@
 `scripts/workflow_channels.py` exposes `plot_spectra(params, out)`,
 `validate_linefree(params, out)` and `flag_line(params, out)`. Pass a parameter
 dictionary and a pre-created empty directory separate from the input MS.
-Each writes artifacts there and returns a JSON-safe dictionary. CASA imports
-are lazy. CLI equivalents take JSON files.
-
-```sh
-python scripts/workflow_channels.py plot-spectra plot-params.json run/plots
-python scripts/workflow_channels.py validate-linefree validate-params.json run/linefree
-python scripts/workflow_channels.py flag-line flag-params.json run/flagged-copy
-```
+Each writes artifacts there and returns a JSON-safe dictionary. For workflow
+runs use [casa_workflow.py](cli.md) with the shared operation log. Direct
+Python calls and the module's standalone CLI bypass stage logging and resume.
 
 ## `plot-spectra`
 
@@ -29,7 +24,8 @@ python scripts/workflow_channels.py flag-line flag-params.json run/flagged-copy
   "antenna": "",
   "timerange": "",
   "uvrange": "",
-  "avgtime": "30s",
+  "avgtime": "100000",
+  "avgscan": true,
   "plotrange": [0, 255, 0, 1.2],
   "export_text": false,
   "plot_timeout_seconds": 180
@@ -38,10 +34,25 @@ python scripts/workflow_channels.py flag-line flag-params.json run/flagged-copy
 
 Use `field_spw` pairs or the Cartesian product of `field_ids` and `spw_ids`.
 Supported columns are `DATA`, `CORRECTED_DATA`, `MODEL_DATA` and `FLOAT_DATA`.
-`avgtime` allows time averaging. Channel averaging stays off for a zero-based
+By default, `avgtime="100000"` averages across scans (`avgscan=true`) in
+100000-second bins per baseline, field and SPW. Longer observations can span
+multiple bins. Other time bins default to `avgscan=false` unless overridden.
+Use `avgtime=""` to disable time averaging. The wrapper strips a trailing `s`.
+Channel averaging stays off for a zero-based
 native-channel x-axis. Optional `plotrange` uses `[xmin, xmax, ymin, ymax]`
 in channels and amplitude. `export_text: true` exports all plotted sample
 values, beyond the interactive Locate subset.
+
+Before the first plot, `baseline_distribution.json` records full coverage for
+the union of requested field/SPW pairs, once per batch. See `baseline_distribution`
+in the stage result for field summaries and their `spws` breakdown. Each
+`klambda` object gives min, p10, p25, median, p75, p90 and max. Each usable
+cross-correlation MS row contributes once, before scan, antenna, time,
+correlation, UV cuts and averaging. Row flags, cell flags, finite data and
+positive finite weights determine eligibility. Empty groups have zero
+`usable_rows` and null statistics. Projected distance uses
+`hypot(U,V) × mean(CHAN_FREQ) / 299792458 / 1000` per SPW.
+Use this distribution to select follow-up `uvrange` cuts such as `"<100klambda"`.
 
 Each CASA `plotms` call runs under `sys.executable` in a child process with
 `plot_timeout_seconds` limiting each call. Logs capture stdout/stderr under `out`. Outputs include per-export
@@ -49,6 +60,13 @@ logs, a PNG and JSON sidecar per field/SPW, and `plot_spectra.json`.
 Pass its `identity` (resolved MS path, row count, visibility column, selected
 fields and phase centers, selected SPW channel-grid hashes) in the reviewed
 selection to `validate-linefree`.
+
+For full and zoomed views in a single logged stage, add e.g.
+`"jobs": [{}, {"field_spw": [[0, 3]], "plotrange": [80, 120, 0, 1.2], "uvrange": "<100m"}]`.
+Each job inherits top-level options and can override `field_spw`, `plotrange`,
+`uvrange`, `antenna`, `timerange`, `scan`, `correlation`, `avgtime`, `avgscan` or `export_text`.
+Jobs share the MS and column. Use `jobs.0.identity` from a job covering all
+reviewed pairs. Outputs are separated by job. Resume operates on the whole stage.
 
 ## `validate-linefree`
 
@@ -94,7 +112,7 @@ selection to `validate-linefree`.
 `expected_field_spw` must exactly match reviewed pairs. Each window requires
 `decision` set to `accepted`, evidence references and one or more sorted,
 non-overlapping, inclusive zero-based `[start, end]` ranges. Missing or
-unresolved windows stop validation. Identity must exactly match current MS
+unresolved windows stop validation. A plot batch may include extra records in `fields`, `spws` and `field_spw`. Each requested record must match exactly, including data description IDs. Check MS
 path, row count, field names and phase centers, selected SPW grid hashes,
 correlations and visibility column. Redo plots and decisions after split,
 concatenation, regridding or any other input change.
@@ -113,7 +131,13 @@ flagged, row-flagged or non-finite samples from usable counts.
 - `minimum_selected_channel_usable_fraction` is the lowest usable fraction across selected channels.
 - `span_fraction` divides inclusive low-to-high channel span by SPW channel count.
 
-All thresholds are required. Use 0–1 except for positive integer `min_channels`.
+The four example values above are defaults. Omit `thresholds` or override
+individual keys. They screen for channel count, overall and worst-channel
+usability, and frequency span. They cannot establish absence of line emission.
+For narrow SPWs or heavily flagged edges, review `per_window[].zero_usable_channels`
+(selected channels with no finite unflagged samples), revise ranges explicitly
+and rerun. Windows are never silently trimmed. Record the evidence for any
+threshold change. Use 0–1 except for positive integer `min_channels`.
 Integer `fitorder` must satisfy 0 ≤ order < selected channel count. Threshold
 failure writes a validation report and raises.
 
@@ -127,7 +151,9 @@ then SPW in `validate_linefree.json`.
 }
 ```
 
-Pass `fitspec` with exact field/SPW coverage to continuum subtraction.
+Pass the entire successful `line_free_selection` unchanged to continuum
+subtraction. Keep its `validation_report` file and use `required_field_spws`
+to request a subset. Rerun validation for legacy selections without a report.
 `continuum_spw_by_field` maps field IDs to compact CASA SPW/channel strings
 for continuum imaging. Downstream `line_free_selection` includes MS path,
 bound identity, accepted windows with `nchan`, `fitorder` and `fitspec`.

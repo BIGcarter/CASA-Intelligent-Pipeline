@@ -3,12 +3,14 @@
 import argparse
 from contextlib import contextmanager
 import ctypes
+import errno
 import fcntl
 import hashlib
 from importlib import import_module, metadata
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import traceback
 import uuid
@@ -63,6 +65,19 @@ def runtime():
         for source in sorted(sources.iterdir())
         if source.suffix in {".py", ".awk"}
     }
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", *args], cwd=sources.parent, stderr=subprocess.DEVNULL, text=True,
+        ).strip()
+
+    try:
+        versions["git"] = {
+            "commit": git("rev-parse", "HEAD"),
+            "dirty": bool(git("status", "--porcelain", "--", ".")),
+        }
+    except (OSError, subprocess.CalledProcessError):
+        versions["git"] = None
     return versions
 
 
@@ -111,7 +126,12 @@ def tree_signature(path):
     digest = hashlib.sha256()
     entries = [path]
     if path.is_dir():
-        entries.extend(sorted(path.rglob("*")))
+        def raise_walk_error(error):
+            raise error
+
+        for root, dirs, files in os.walk(path, onerror=raise_walk_error):
+            dirs.sort()
+            entries.extend(Path(root) / name for name in dirs + sorted(files))
     for entry in entries:
         if entry.name == "table.lock":
             continue
@@ -135,10 +155,14 @@ def input_signatures(value):
     elif isinstance(value, str) and value:
         try:
             path = Path(value).expanduser().resolve()
-            if path != Path.cwd() and path.exists():
-                files[str(path)] = tree_signature(path)
-        except (OSError, ValueError):
-            pass
+            path.stat()
+        except OSError as exc:
+            # Parameters also include free text and long CASA channel expressions.
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG):
+                return files
+            raise
+        if path != Path.cwd():
+            files[str(path)] = tree_signature(path)
     return files
 
 
@@ -267,6 +291,11 @@ def perform(root, state, operation_log=None, reason=None):
                 write_json(output / "result.json", result)
                 attempt.update(status="complete", result=result, output_signature=tree_signature(output))
             results[name] = result
+        except KeyboardInterrupt:
+            if attempt is not None:
+                attempt.update(status="interrupted", finished_at=now())
+                write_json(state_path, state)
+            raise
         except Exception as exc:
             if attempt is None:
                 output = root / "stages" / name / uuid.uuid4().hex[:12]

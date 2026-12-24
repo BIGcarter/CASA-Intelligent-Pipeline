@@ -1,6 +1,6 @@
 # Line-free channel review from visibilities
 
-Before plotting spectra for a new line-free mask, inspect projected baseline coverage in calibrated visibilities. A supplied mask is usable after checking provenance, selection and channel grid. The final line cube remains a requested downstream science product.
+For a new line-free mask, start with an all-baseline `plot-spectra` run. It measures projected baseline coverage in kλ before plotting. Inspect `baseline_distribution.json` before choosing shorter baseline cuts. A supplied mask is usable after checking provenance, selection and channel grid. The final line cube remains a requested downstream science product.
 
 ## Export the evidence
 

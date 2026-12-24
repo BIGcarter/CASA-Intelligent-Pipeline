@@ -22,7 +22,7 @@ log="$work/operations.jsonl"
 "$casa_python" "$runner" resume --run-dir runs/target --operation-log "$log"
 ```
 
-`run.json` tracks stage attempts, each with its own directory and associated stage/CASA logs. Failure stops the plan. `resume` retries interrupted or failed stages and reuses completed attempts only for matching task, resolved parameters, recorded inputs, runtime and output signatures. Extend or revise via `resume --plan revised.json`, keeping IDs for reuse. Bulk signatures use size and modification time. Keep external input provenance for stronger verification when needed.
+`run.json` tracks stage attempts, each with its own directory and associated stage/CASA logs. Failure stops the plan. `resume` retries interrupted or failed stages and reuses completed attempts only for matching task, resolved parameters, recorded inputs, runtime and output signatures. Extend or revise via `resume --plan revised.json`, keeping IDs for reuse. Each attempt records workflow source hashes and, when available, the skill Git commit and dirty flag under `runtime.git`. Bulk signatures use size and modification time, ignoring directory timestamps and `table.lock`. Read failures during fingerprinting stop reuse. Keep external input provenance for stronger verification when needed.
 
 When windows require agent review, stop the first plan at `plot-spectra`. Run `validate-linefree` later with evidence-backed ranges. Use its `line_free_selection` for `subtract-continuum` and `continuum_spw_by_field` for per-field imaging. For differing mosaic windows, find a common valid selection or prepare separate selected inputs before joint imaging.
 

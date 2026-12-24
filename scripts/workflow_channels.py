@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 import os
+import re
 from pathlib import Path
 import shutil
 import struct
@@ -411,18 +412,30 @@ def _channel_counts(table_factory, ms_path, field_id, spw_id, data_column=None):
     return total, usable
 
 
+DEFAULT_THRESHOLDS = {
+    "min_channels": 30,
+    "min_usable_fraction": 0.5,
+    "min_channel_usable_fraction": 0.1,
+    "min_span_fraction": 0.5,
+}
+
+
 def _thresholds(params):
-    values = params.get("thresholds")
-    if not isinstance(values, dict):
-        raise ValueError("thresholds must include minimum channel and coverage values")
-    required = ("min_channels", "min_usable_fraction", "min_channel_usable_fraction", "min_span_fraction")
-    missing = [key for key in required if key not in values]
-    if missing:
-        raise ValueError("Missing threshold(s): {}".format(", ".join(missing)))
+    overrides = params.get("thresholds", {})
+    if not isinstance(overrides, dict):
+        raise ValueError("thresholds must be an object")
+    unknown = overrides.keys() - DEFAULT_THRESHOLDS.keys()
+    if unknown:
+        raise ValueError("Unknown thresholds: " + ", ".join(sorted(unknown)))
+    values = {**DEFAULT_THRESHOLDS, **overrides}
     result = {"min_channels": _int_id(values["min_channels"], "min_channels")}
     if result["min_channels"] < 1:
         raise ValueError("min_channels must be at least 1")
-    for key in required[1:]:
+    for key in DEFAULT_THRESHOLDS:
+        if key == "min_channels":
+            continue
+        if isinstance(values[key], bool):
+            raise ValueError(f"{key} must be a fraction")
         try:
             number = float(values[key])
         except (TypeError, ValueError) as exc:
@@ -482,7 +495,7 @@ def _spw_metadata(identity, spw_id):
 def _plotms_worker_main(params_path, result_path):
     with Path(params_path).open("r", encoding="utf-8") as handle:
         worker_params = json.load(handle)
-    _task("plotms")(**worker_params["call"])
+    call_casa_task("plotms", _task("plotms"), **worker_params["call"])
     plot_path = Path(worker_params["plot"])
     if not plot_path.is_file() or plot_path.stat().st_size < 1:
         raise RuntimeError("CASA plotms did not produce {}".format(plot_path))
@@ -564,11 +577,80 @@ def _export_plotms(call, plot_path, out, timeout_seconds, export_format):
     return log_path
 
 
-def _plot_spectra(params, out):
-    """Create native-channel amplitude plots and a selection identity sidecar."""
-    ms_path = _ms_path(params)
-    out = _prepare_out(out, ms_path)
-    data_column = str(params.get("data_column", "DATA")).upper()
+def _avgtime(value):
+    if value == "":
+        return ""
+    match = re.fullmatch(r"([0-9]+(?:[.][0-9]+)?)s?", str(value).strip())
+    if not match or not math.isfinite(float(match[1])) or float(match[1]) <= 0:
+        raise ValueError("avgtime must be empty or a positive number of seconds")
+    return match[1]
+
+
+def _usable_uv_rows(view, column, frequency_hz):
+    """Yield projected lengths in klambda, once per usable cross-correlation row."""
+    import numpy as np
+
+    columns = set(view.colnames())
+    for start in range(0, view.nrows(), 128):
+        count = min(128, view.nrows() - start)
+        uvw = view.getcol("UVW", start, count)
+        flags = view.getcol("FLAG", start, count)
+        good = ~flags & np.isfinite(view.getcol(column, start, count))
+        # Some MSs declare WEIGHT_SPECTRUM but leave its cells undefined.
+        if "WEIGHT_SPECTRUM" in columns and view.iscelldefined("WEIGHT_SPECTRUM", start):
+            weights = view.getcol("WEIGHT_SPECTRUM", start, count)
+        else:
+            weights = view.getcol("WEIGHT", start, count)[:, None, :]
+        good &= np.isfinite(weights) & (weights > 0)
+        lengths = np.hypot(uvw[0], uvw[1]) * (frequency_hz / 299792458.0 / 1000.0)
+        yield lengths[np.isfinite(lengths) & good.any(axis=(0, 1))]
+
+
+def _uv_distribution(chunks):
+    import numpy as np
+
+    values = np.concatenate(chunks) if chunks else np.array([])
+    keys = ("min", "p10", "p25", "median", "p75", "p90", "max")
+    stats = np.percentile(values, [0, 10, 25, 50, 75, 90, 100]).tolist() if values.size else [None] * 7
+    return {"usable_rows": int(values.size), "klambda": dict(zip(keys, stats))}
+
+
+def _baseline_report(factory, ms_path, pairs, column):
+    """Measure full field/SPW coverage before zoom or other plot-only cuts."""
+    from contextlib import closing
+    from itertools import groupby
+
+    with _open_table(factory, ms_path / "DATA_DESCRIPTION") as dd:
+        spws = dd.getcol("SPECTRAL_WINDOW_ID")
+    with _open_table(factory, ms_path / "SPECTRAL_WINDOW") as table:
+        frequencies = {sid: float(table.getcell("CHAN_FREQ", sid).mean())
+                       for sid in sorted({sid for _, sid in pairs})}
+    fields = []
+    with _open_table(factory, ms_path) as main:
+        for fid, group in groupby(sorted(set(pairs)), key=lambda pair: pair[0]):
+            rows = []
+            windows = []
+            for _, sid in group:
+                frequency = frequencies[sid]
+                if not math.isfinite(frequency) or frequency <= 0:
+                    raise ValueError(f"Invalid mean channel frequency for SPW {sid}")
+                chunks = []
+                for ddid, spw in enumerate(spws):
+                    if spw != sid:
+                        continue
+                    query = (f"FIELD_ID == {fid} && DATA_DESC_ID == {ddid} "
+                             "&& ANTENNA1 != ANTENNA2 && !FLAG_ROW")
+                    with closing(main.query(query)) as view:
+                        chunks.extend(_usable_uv_rows(view, column, frequency))
+                windows.append({"spw_id": sid, "frequency_hz": frequency, **_uv_distribution(chunks)})
+                rows.extend(chunks)
+            fields.append({"field_id": fid, **_uv_distribution(rows), "spws": windows})
+    return {"ms": str(ms_path), "data_column": column, "fields": fields,
+            "scope": "All usable rows of requested field/SPW pairs before plot filters and averaging",
+            "frequency_reference": "mean native CHAN_FREQ per SPW"}
+
+
+def _plot_pairs(params):
     raw_pairs = params.get("field_spw")
     if raw_pairs is None:
         field_ids = params.get("field_ids")
@@ -577,12 +659,62 @@ def _plot_spectra(params, out):
             raise ValueError("Specify field_spw or both field_ids and spw_ids")
         raw_pairs = [{"field_id": field_id, "spw_id": spw_id}
                      for field_id in field_ids for spw_id in spw_ids]
-    pairs = _parse_pairs(raw_pairs, "field_spw")
-    table_factory = _casa_table_factory()
-    identity = _identity(table_factory, ms_path, pairs, data_column)
-    avgtime = params.get("avgtime", "")
-    if not isinstance(avgtime, str):
-        raise ValueError("avgtime must be a CASA time-averaging string")
+    return _parse_pairs(raw_pairs, "field_spw")
+
+
+def _plot_spectra(params, out):
+    """Create native-channel amplitude plots and a selection identity sidecar."""
+    ms_path = _ms_path(params)
+    out = _prepare_out(out, ms_path)
+    if "jobs" in params:
+        jobs = params["jobs"]
+        if not isinstance(jobs, list) or not jobs:
+            raise ValueError("jobs must be a non-empty array of plot overrides")
+        allowed = {"field_spw", "plotrange", "uvrange", "antenna", "timerange",
+                   "scan", "correlation", "avgtime", "avgscan", "export_text"}
+        common = {key: value for key, value in params.items() if key != "jobs"}
+        plans = []
+        for index, job in enumerate(jobs):
+            if not isinstance(job, dict) or job.keys() - allowed:
+                raise ValueError(f"Invalid plot overrides in jobs[{index}]")
+            plans.append({**common, **job})
+    else:
+        plans = [params]
+    selections = [tuple(_plot_pairs(plan)) for plan in plans]
+    pairs = sorted({pair for selection in selections for pair in selection})
+    column = str(params.get("data_column", "DATA")).upper()
+    if column not in _VISIBILITY_COLUMNS:
+        raise ValueError(f"Unsupported data_column: {column}")
+    factory = _casa_table_factory()
+    identities = {key: _identity(factory, ms_path, key, column) for key in dict.fromkeys(selections)}
+    report = _baseline_report(factory, ms_path, pairs, column)
+    report_path = out / "baseline_distribution.json"
+    _write_json(report_path, report)
+    baseline = {"baseline_report": str(report_path), "baseline_distribution": report["fields"]}
+    if "jobs" in params:
+        results = []
+        for index, plan in enumerate(plans):
+            directory = out / f"job-{index:04d}"
+            directory.mkdir()
+            job = _plot_job(plan, directory, ms_path, column, identities[selections[index]], report_path)
+            _write_json(directory / "plot_spectra.json", job)
+            results.append(job)
+        result = {"task": "plot-spectra", "status": "ok", "measurement_set": str(ms_path),
+                  **baseline, "jobs": results, "result_file": str(out / "plot_spectra.json")}
+    else:
+        result = _plot_job(params, out, ms_path, column, identities[selections[0]], report_path)
+        result.update(baseline)
+    _write_json(out / "plot_spectra.json", result)
+    return _jsonable(result)
+
+
+def _plot_job(params, out, ms_path, data_column, identity, report_path):
+    pairs = _plot_pairs(params)
+    avgtime = _avgtime(params.get("avgtime", "100000"))
+    # Keep shorter, explicitly configured bins within each scan by default.
+    avgscan = params.get("avgscan", avgtime == "100000")
+    if not isinstance(avgscan, bool):
+        raise ValueError("avgscan must be true or false")
     try:
         timeout_seconds = float(params.get("plot_timeout_seconds", 180.0))
     except (TypeError, ValueError) as exc:
@@ -600,6 +732,7 @@ def _plot_spectra(params, out):
         "timerange": str(params.get("timerange", "")),
         "uvrange": str(params.get("uvrange", "")),
         "avgtime": avgtime,
+        "avgscan": bool(avgtime) and avgscan,
         "plotrange": plotrange,
     }
     products = []
@@ -620,7 +753,9 @@ def _plot_spectra(params, out):
                 "antenna": selection["antenna"],
                 "timerange": selection["timerange"],
                 "uvrange": selection["uvrange"],
+                "averagedata": bool(selection["avgtime"]),
                 "avgtime": selection["avgtime"],
+                "avgscan": selection["avgscan"],
                 "avgchannel": "",
                 "plotrange": selection["plotrange"],
                 "selectdata": True,
@@ -642,6 +777,7 @@ def _plot_spectra(params, out):
                     text_call, text_path, out, timeout_seconds, export_format="txt"
                 )
             sidecar = {
+                "baseline_report": str(report_path),
                 "ms": str(ms_path),
                 "identity": identity,
                 "field_id": field_id,
@@ -687,8 +823,7 @@ def _plot_spectra(params, out):
         "plots": products,
         "result_file": str(out / "plot_spectra.json"),
     }
-    _write_json(out / "plot_spectra.json", result)
-    return _jsonable(result)
+    return result
 
 
 def _validate_linefree(params, out):
@@ -769,6 +904,7 @@ def _validate_linefree(params, out):
                 "nchan": nchan,
                 "ranges": window["ranges"],
                 "selected_channel_count": len(selected),
+                "zero_usable_channels": [ch for ch in selected if not usable[ch]],
                 "usable_fraction": usable_fraction,
                 "minimum_selected_channel_usable_fraction": min_channel_fraction,
                 "span_fraction": span_fraction,
@@ -813,6 +949,7 @@ def _validate_linefree(params, out):
             "line_free_selection": {
                 "ms": str(ms_path),
                 "identity": actual_identity,
+                "validation_report": str(out / "validate_linefree.json"),
                 "windows": validated_windows,
                 "fitorder": fitorder,
                 "fitspec": compiled,

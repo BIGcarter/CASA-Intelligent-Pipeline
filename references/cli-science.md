@@ -41,7 +41,9 @@ stopping criteria explicitly.
 
 Supply `vis`, explicit boolean `accept` and required `gaincal` arguments
 `field`, `spw`, `solint` and `refant`. Add `calmode`, `gaintype`, `combine`
-or other solve parameters as needed. The wrapper copies the input to
+or other solve parameters as needed. Defaults are phase-only `calmode="p"`
+and `minsnr=3.0` as a starting solution S/N cut. Review actual coverage and
+record reasons for changes. The wrapper copies the input to
 `out/private.ms` before solving. Require nonzero `MODEL_DATA` or supply
 a CASA `model_image` for `ft` to load into that private copy.
 
@@ -49,7 +51,23 @@ a CASA `model_image` for `ft` to load into that private copy.
 - True requires `apply_vis`, copied to `out/applied.ms` before `applycal`.
   Only this round's table serves as `gaintable`. Nest other keywords in
   `applycal`. Override solve selections with `apply_field` and `apply_spw`
-  for the target as needed.
+  for the target as needed. With `combine` containing `spw`, supply
+  `applycal.spwmap` explicitly, indexed by target SPW ID. For example,
+  `[0,0,2,2]` maps target IDs 0–3 to solution IDs 0 and 2 in pairs. Verify
+  actual groups against observation metadata. Every selected target must
+  map to an SPW with at least one unflagged solution. Check time, antenna and
+  field coverage separately.
+
+The historical `accept` parameter authorizes trial application only. A successful
+application returns `trial_applied` (formerly `accepted_applied`). Compare the
+trial image with the last accepted image before recording a decision. Never
+promote a rejected trial model. The runner compares `flagdata` summaries on
+the apply selection and saves `apply_flags.json`. By default, an increase in flagged
+fraction is recorded and the trial proceeds to imaging. Evaluate changes in
+coverage alongside image noise, flux and residuals. Only set `max_flag_increase`
+when a project requires a hard limit on the absolute increase in fraction
+([0, 1]). Exceeding that explicit limit stops the trial with `data_loss`.
+Inspect per-SPW losses separately since the net fraction can hide them.
 
 Both copies stay separate from supplied MSs. Optional `max_flagged_fraction`
 sets a hard solution-table flag fraction limit. Results record `acceptance_note`.
@@ -62,7 +80,7 @@ Required keys
 - Set `datacolumn` explicitly (`data`, `corrected`, `model`, `float_data` or
   `lag_data`). It must match both MS and selection identity.
 - Pass the validator's accepted `line_free_selection` including `ms`, `identity`,
-  `fitorder`, `fitspec` and `windows`.
+  `fitorder`, `fitspec`, `windows` and `validation_report`. Keep the original successful report on disk. Rerun validation after changes to flags or visibility values.
 - List every fit/subtraction pair in non-empty `required_field_spws` as
   `[field_id, spw_id]` or `{ "field_id": ..., "spw_id": ... }`.
 
@@ -72,7 +90,7 @@ current source column, and field/SPW availability. Each required pair needs an
 accepted window whose inclusive native-channel ranges are within current SPW
 bounds. The selection may contain other reviewed pairs.
 `required_field_spws` chooses the subset. The wrapper rebuilds its nested CASA
-`fitspec` and compares it with the validator's compiled `fitspec`, when present.
+`fitspec` and compares it with the validator's compiled `fitspec`.
 
 To avoid CASA's all-channel fallback for an omitted fit, pairs are grouped by
 identical SPW sets. Each call selects exactly one field group and SPW set, so

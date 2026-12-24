@@ -86,10 +86,10 @@ def record_casa_task(name, params):
 
 
 def call_casa_task(name, task, /, **params):
-    with record_casa_task(name, params) as record:
+    with record_casa_task(name, params):
         result = task(**params)
-        if record is not None and result is False:
-            record.update(outcome="failed", error="CASA task returned False")
+        if result is False:
+            raise RuntimeError(f"CASA task {name} returned False")
         return result
 
 
